@@ -36,13 +36,13 @@ describe('ice (#71–74, #100–110)', () => {
 });
 
 describe('thorn vine (#83 / #84)', () => {
-  it('grows thorns past its outline that kill', () => {
+  it('fits its thorny silhouette to the rectangle and kills', () => {
     const m = mapWith({ role: 'wall', shape: { type: 'rect', x: 600, y: 300, w: 40, h: 400 }, vine: true });
     expect(m.objects[0].vine).toBe(true);
     const o = compileObject(m.objects[0]);
-    // Thorns reach out beyond the rectangle
-    expect(o.minX).toBeLessThan(598);
-    expect(o.maxX).toBeGreaterThan(642);
+    // A rectangle vine is the reference silhouette fitted to the rectangle
+    expect(o.minX).toBeCloseTo(600);
+    expect(o.maxX).toBeCloseTo(640);
     const sim = new Simulation(m);
     sim.start(120, 540);
     sweep(sim, 0, 120, 540, 700, 540, 600);
