@@ -25,11 +25,6 @@ import {
   FONT_MAIN, mapPointer, releaseRenderCaches, unitsPerPx,
 } from './render';
 
-/**
- * When the mouse is idle and no events arrive, the simulation advances "in place",
- * but only up to this far behind the current time, so input that hasn't arrived yet isn't overwritten.
- */
-const IDLE_MARGIN_MS = 40;
 const TRAIL_POINTS = 800;
 /** Smallest gap between trail points, in screen pixels (closer samples only move the head) */
 const TRAIL_STEP_PX = 1.5;
