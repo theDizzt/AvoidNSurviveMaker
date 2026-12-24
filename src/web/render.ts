@@ -340,7 +340,21 @@ function offscreen(w: number, h: number): [HTMLCanvasElement, CanvasRenderingCon
  *
  * Rendered at device resolution and cached until the map, theme or canvas size changes.
  */
+type Role = CompiledObject['role'];
+
+// Keep original indices and paint order. Visibility and poses still change every frame.
+function indexRoles(objects: readonly CompiledObject[]) {
+  const groups = new Map<Role, number[]>();
+  objects.forEach(({ role }, i) => {
+    const indices = groups.get(role);
+    if (indices) indices.push(i);
+    else groups.set(role, [i]);
+  });
+  return groups;
+}
+
 interface StaticLayer {
+  roles: Map<Role, number[]>;
   /** Floor + wall mass, ready to draw when nothing moves */
   layer: HTMLCanvasElement;
   /** Static wall mass alone (no shadow / rim): `outside` + `wallPieces` */
@@ -580,9 +594,9 @@ function buildStaticLayer(map: MapData, objects: readonly CompiledObject[], scal
   drawWallMass(s, wallCanvas, scale);
   if (!needsComposite(map, objects)) {
     for (const c of [floor, outside, wallPieces]) freeCanvas(c);
-    return { layer, walls: wallCanvas, scale };
+    return { roles: indexRoles(objects), layer, walls: wallCanvas, scale };
   }
-  return { layer, walls: wallCanvas, scale, dyn: { floor, outside, wallPieces, frame: offscreen(w, h)[0], composite: offscreen(w, h)[0], valid: false, conceal: false, pieces: new Map(), stamp: 0 } };
+  return { roles: indexRoles(objects), layer, walls: wallCanvas, scale, dyn: { floor, outside, wallPieces, frame: offscreen(w, h)[0], composite: offscreen(w, h)[0], valid: false, conceal: false, pieces: new Map(), stamp: 0 } };
 }
 
 /** 0 → 1 → 0 once per cycle (`speed` cycles per second) */
@@ -1133,7 +1147,9 @@ export function drawMap(
   const shown = (i: number) => !opts.hidden?.[i] && !blinkFlicker(i);
   const channels = opts.channels ?? initialChannels(map);
   // Electricity (#91, #94–97): which objects are wired, and the power now (as it starts, outside a run)
-  const circuitStart = map.objects.some((m) => m.role === 'wire' || m.role === 'power') ? initialPower(map, objects) : null;
+  const st = staticLayer(ctx, map, objects);
+  const { roles } = st;
+  const circuitStart = roles.has('wire') || roles.has('power') ? initialPower(map, objects) : null;
   const power = opts.power ?? circuitStart?.power;
   const wired = circuitStart?.circuit.isTarget;
   const doorOpenAt = (m: MapObject, i: number) => opts.doorOpen?.[i] ?? (m.door!.mode === 'auto' ? autoDoorOpen(m.door!, t) : channels[m.door!.color] ? 1 : 0);
@@ -1141,9 +1157,9 @@ export function drawMap(
 
   // Moving paths, moving walls and doors join the static scene: paths cut the wall mass, walls
   // and door panels add to it, all in the same world-aligned fill, shadow and rim
-  const st = staticLayer(ctx, map, objects);
+
   st.secretReady = false;
-  const conceal = opts.secretCursor !== undefined && objects.some((o, i) => o.role === 'secret' && shown(i));
+  const conceal = opts.secretCursor !== undefined && !!roles.get('secret')?.some(shown);
   const isSaw = (i: number) => ownLook(map.objects[i]);
   const moving = objects.some((o, i) => movesWallMass(map, o, i) || isDoor(map.objects[i]));
   const dyn = st.dyn;
@@ -1298,25 +1314,28 @@ export function drawMap(
   // graphics quality: a whole-screen layer more every frame
   if ((theme?.path.anim || theme?.wall.anim) && options.graphics !== 'low') drawSurfaceAnims(ctx, map, st, dyn && (moving || conceal) ? dyn.frame : st.walls, opts.now ?? t);
   // Conveyor belts (#69): on the floor, under the walls that cross them
-  if (objects.some((o, i) => o.role === 'conveyor' && shown(i))) drawBelts(ctx, map, objects, st, dyn && (moving || conceal) ? dyn.frame : st.walls, opts.now ?? t, shown);
+  if (roles.get('conveyor')?.some(shown)) drawBelts(ctx, map, objects, st, dyn && (moving || conceal) ? dyn.frame : st.walls, opts.now ?? t, shown);
   // Ponds and radioactive water (#86 / #87); lily pads (#85) float on them
-  if (objects.some((o, i) => o.role === 'liquid' && shown(i))) drawLiquids(ctx, map, objects, dyn && (moving || conceal) ? dyn.frame : st.walls, opts.now ?? t, shown, timeOf);
-  objects.forEach((o, i) => {
-    if (o.role === 'lily' && shown(i)) drawLily(ctx, o, timeOf(i), i);
+  if (roles.get('liquid')?.some(shown)) drawLiquids(ctx, map, objects, dyn && (moving || conceal) ? dyn.frame : st.walls, opts.now ?? t, shown, timeOf);
+  roles.get('lily')?.forEach((i) => {
+    if (shown(i)) drawLily(ctx, objects[i], timeOf(i), i);
   });
   // Radiation (#115–117): zones on the floor, then the waste's growing auras, then the waste itself
-  if (objects.some((o) => o.role === 'rad')) {
+  if (roles.has('rad')) {
     const now = opts.now ?? t;
-    objects.forEach((o, i) => {
-      if (o.role === 'rad' && o.src?.rad?.kind === 'zone' && shown(i)) drawRadZone(ctx, o, timeOf(i), now, i);
+    roles.get('rad')?.forEach((i) => {
+      const o = objects[i];
+      if (o.src?.rad?.kind === 'zone' && shown(i)) drawRadZone(ctx, o, timeOf(i), now, i);
     });
-    objects.forEach((o, i) => {
+    roles.get('rad')?.forEach((i) => {
+      const o = objects[i];
       const a = o.src?.rad?.aura;
-      if (o.role === 'rad' && a && shown(i)) drawRadAura(ctx, o, a, timeOf(i), now);
+      if (a && shown(i)) drawRadAura(ctx, o, a, timeOf(i), now);
     });
-    objects.forEach((o, i) => {
+    roles.get('rad')?.forEach((i) => {
+      const o = objects[i];
       const r = o.src?.rad;
-      if (o.role === 'rad' && r && r.kind !== 'zone' && shown(i)) drawRadWaste(ctx, o, r.kind, timeOf(i), now, i);
+      if (r && r.kind !== 'zone' && shown(i)) drawRadWaste(ctx, o, r.kind, timeOf(i), now, i);
     });
   }
 
@@ -1324,7 +1343,7 @@ export function drawMap(
   // Locked GOAL (coins still to collect): dark gray, with the coins collected so far, e.g. "3/10"
   const left = opts.coinsLeft ?? 0;
   if (left > 0) {
-    const total = map.objects.reduce((n, o) => n + (o.role === 'coin' ? 1 : 0), 0);
+    const total = roles.get('coin')?.length ?? 0;
     zone(ctx, map.goal, COLORS.goalLocked, COLORS.goalLockedEdge, `${Math.max(0, total - left)}/${total}`, false, map.goalShape);
   } else zone(ctx, map.goal, COLORS.goal, COLORS.goalEdge, tr('zone.goal'), true, map.goalShape);
 
@@ -1351,9 +1370,10 @@ export function drawMap(
   }
 
   // Text boxes lie on the floor and walls
-  objects.forEach((o, i) => {
+  roles.get('text')?.forEach((i) => {
+    const o = objects[i];
     const m = map.objects[i];
-    if (o.role === 'text' && m?.text && shown(i)) drawTextBox(ctx, o, timeOf(i), m.text);
+    if (m?.text && shown(i)) drawTextBox(ctx, o, timeOf(i), m.text);
   });
   // Grinders and saw blades sit behind the walls they cut into, throwing dust where they touch one
   if (objects.some((o, i) => map.objects[i]?.saw && o.role === 'wall' && shown(i))) {
@@ -1417,11 +1437,12 @@ export function drawMap(
     for (const spray of sprays) spray(ctx);
   }
   // Crates (#70), where their belts have carried them
-  objects.forEach((o, i) => {
-    if (o.role === 'luggage' && shown(i)) drawCrate(ctx, o, timeOf(i));
+  roles.get('luggage')?.forEach((i) => {
+    const o = objects[i];
+    if (shown(i)) drawCrate(ctx, o, timeOf(i));
   });
   // Magnets (#99), their fields while on, and the metal boxes (#98) they drag
-  if (objects.some((o) => o.role === 'magnet' || o.role === 'metal')) {
+  if (roles.has('magnet') || roles.has('metal')) {
     const now = opts.now ?? t;
     const magnetOn = (m: MapObject, i: number) => {
       const link = m.link;
@@ -1432,16 +1453,19 @@ export function drawMap(
       }
       return true;
     };
-    objects.forEach((o, i) => {
+    roles.get('magnet')?.forEach((i) => {
+      const o = objects[i];
       const m = map.objects[i];
-      if (o.role === 'magnet' && m?.magnet && shown(i) && magnetOn(m, i) && m.magnet.strength > 0) drawMagnetField(ctx, o, m.magnet.range, timeOf(i), now);
+      if (m?.magnet && shown(i) && magnetOn(m, i) && m.magnet.strength > 0) drawMagnetField(ctx, o, m.magnet.range, timeOf(i), now);
     });
-    objects.forEach((o, i) => {
-      if (o.role === 'metal' && shown(i)) drawMetalBox(ctx, o, timeOf(i));
+    roles.get('metal')?.forEach((i) => {
+      const o = objects[i];
+      if (shown(i)) drawMetalBox(ctx, o, timeOf(i));
     });
-    objects.forEach((o, i) => {
+    roles.get('magnet')?.forEach((i) => {
+      const o = objects[i];
       const m = map.objects[i];
-      if (o.role === 'magnet' && m && shown(i)) drawMagnet(ctx, o, timeOf(i), magnetOn(m, i));
+      if (m && shown(i)) drawMagnet(ctx, o, timeOf(i), magnetOn(m, i));
     });
   }
   // Thorn vines (#83 / #84)
@@ -1494,12 +1518,14 @@ export function drawMap(
     drawSwitch(ctx, o, timeOf(i), map.objects[i], channels[trig.color] === 1, opts.progress?.[i] ?? 0);
   });
   // Electric switches, pulleys, timers and inverters (#94–97)
-  objects.forEach((o, i) => {
+  roles.get('power')?.forEach((i) => {
+    const o = objects[i];
     const m = map.objects[i];
-    if (o.role === 'power' && m?.power && shown(i)) drawPowerDevice(ctx, o, m, m.power, !!power?.[i], opts.progress?.[i] ?? 0, opts.pulleyAngle?.[i] ?? 0, opts.now ?? t);
+    if (m?.power && shown(i)) drawPowerDevice(ctx, o, m, m.power, !!power?.[i], opts.progress?.[i] ?? 0, opts.pulleyAngle?.[i] ?? 0, opts.now ?? t);
   });
-  objects.forEach((o, i) => {
-    if (o.role === 'coin' && shown(i)) drawCoin(ctx, o, timeOf(i));
+  roles.get('coin')?.forEach((i) => {
+    const o = objects[i];
+    if (shown(i)) drawCoin(ctx, o, timeOf(i));
   });
   // Falling rocks (#51): a shadow growing where the rock will land, and shards once it has
   const fallEdge = theme ? theme.wall.edge : COLORS.wallEdge;
@@ -1508,24 +1534,28 @@ export function drawMap(
     if (f) drawFallEffects(ctx, o, f, timeOf(i), fallEdge, i);
   });
   // Pulleys (#52)
-  objects.forEach((o, i) => {
+  roles.get('pulley')?.forEach((i) => {
+    const o = objects[i];
     const p = map.objects[i]?.pulley;
-    if (p && o.role === 'pulley' && shown(i)) drawPulley(ctx, o, timeOf(i), p, opts.pulleyAngle?.[i] ?? 0);
+    if (p && shown(i)) drawPulley(ctx, o, timeOf(i), p, opts.pulleyAngle?.[i] ?? 0);
   });
   // Crystal stars (#59)
-  objects.forEach((o, i) => {
-    if (o.role === 'crystal' && shown(i)) drawCrystal(ctx, o, timeOf(i), opts.now ?? t);
+  roles.get('crystal')?.forEach((i) => {
+    const o = objects[i];
+    if (shown(i)) drawCrystal(ctx, o, timeOf(i), opts.now ?? t);
   });
   // Torches (#57 / #58), unless being carried (or dark: a wire can switch one off)
   const lightState = { channels, power, wired };
-  objects.forEach((o, i) => {
+  roles.get('torch')?.forEach((i) => {
+    const o = objects[i];
     const m = map.objects[i];
-    if (o.role === 'torch' && shown(i) && !opts.carried?.[i] && (!m || lightLit(m, i, lightState))) drawTorch(ctx, o, timeOf(i), opts.now ?? t, i);
+    if (shown(i) && !opts.carried?.[i] && (!m || lightLit(m, i, lightState))) drawTorch(ctx, o, timeOf(i), opts.now ?? t, i);
   });
   // Spotlights (#88–90): the beam, then the lamp
-  objects.forEach((o, i) => {
+  roles.get('spot')?.forEach((i) => {
+    const o = objects[i];
     const m = map.objects[i];
-    if (o.role !== 'spot' || !m?.spot || !shown(i)) return;
+    if (!m?.spot || !shown(i)) return;
     const lit = lightLit(m, i, lightState);
     if (lit) drawSpotBeam(ctx, o, m.spot, timeOf(i));
     drawSpotFixture(ctx, o, m.spot, timeOf(i), lit);
@@ -1538,18 +1568,21 @@ export function drawMap(
   });
   if (opts.beams) drawBeams(ctx, opts.beams);
   // Emitters on top of their own beams
-  objects.forEach((o, i) => {
+  roles.get('laser')?.forEach((i) => {
+    const o = objects[i];
     const m = map.objects[i];
-    if (o.role === 'laser' && m?.laser && shown(i)) drawEmitter(ctx, o, timeOf(i), m);
+    if (m?.laser && shown(i)) drawEmitter(ctx, o, timeOf(i), m);
   });
   // Turrets (#60) and missile launchers (#61)
-  objects.forEach((o, i) => {
+  roles.get('turret')?.forEach((i) => {
+    const o = objects[i];
     const tu = map.objects[i]?.turret;
-    if (o.role === 'turret' && tu && shown(i)) drawTurret(ctx, o, timeOf(i), tu, opts.turretAim?.[i] ?? 0);
+    if (tu && shown(i)) drawTurret(ctx, o, timeOf(i), tu, opts.turretAim?.[i] ?? 0);
   });
   // Safe zones on top: whatever passes under them is harmless there
-  objects.forEach((o, i) => {
-    if (o.role === 'safe' && shown(i)) drawSafeZone(ctx, o, timeOf(i));
+  roles.get('safe')?.forEach((i) => {
+    const o = objects[i];
+    if (shown(i)) drawSafeZone(ctx, o, timeOf(i));
   });
   if (opts.gridOnTop) drawGrid(ctx, map, COLORS.gridTop);
 }
