@@ -1,3 +1,4 @@
+import { mergeRects, type PixelRect } from './dirty-rects';
 import { language, t as tr } from './i18n';
 import { createPatternTile, PATTERN_RES } from './theme-pattern';
 import { displayTime } from '../core/time';
@@ -394,7 +395,7 @@ interface DynamicLayers {
    * Per object taking part, as last composed: shown, its pose (dx, dy, cos, sin; a door's opening
    * in `a`), the cursor for a secret wall's reveal, and its area. `stamp`: the last frame seen in
    */
-  pieces: Map<number, { stamp: number; on: number; a: number; b: number; c: number; d: number; cx: number; cy: number; box: Bounds }>;
+  pieces: Map<number, { stamp: number; on: number; dx: number; dy: number; cos: number; sin: number; cx: number; cy: number; box: Bounds }>;
   stamp: number;
 }
 
@@ -729,7 +730,7 @@ function drawWallMass(s: CanvasRenderingContext2D, walls: HTMLCanvasElement, sca
  */
 const outlineCache = new WeakMap<CompiledObject, [Path2D, Path2D]>();
 
-function tracePosed(g: Path2D, o: CompiledObject, t: number, hole = false): void {
+function tracePosed(g: Path2D, o: CompiledObject, pose: number | Transform, hole = false): void {
   let paths = outlineCache.get(o);
   if (!paths) {
     const { poly } = o;
@@ -749,16 +750,14 @@ function tracePosed(g: Path2D, o: CompiledObject, t: number, hole = false): void
     paths = [build(false), build(area > 0)];
     outlineCache.set(o, paths);
   }
-  transformAt(o, t, tf);
+  const transform = typeof pose === 'number' ? tf : pose;
+  if (typeof pose === 'number') transformAt(o, pose, transform);
   g.addPath(paths[hole ? 1 : 0], {
-    a: tf.cos, b: tf.sin, c: -tf.sin, d: tf.cos,
-    e: o.px + tf.dx - tf.cos * o.px + tf.sin * o.py,
-    f: o.py + tf.dy - tf.sin * o.px - tf.cos * o.py,
+    a: transform.cos, b: transform.sin, c: -transform.sin, d: transform.cos,
+    e: o.px + transform.dx - transform.cos * o.px + transform.sin * o.py,
+    f: o.py + transform.dy - transform.sin * o.px - transform.cos * o.py,
   });
 }
-
-/** A rectangle in a layer's pixels */
-interface PixelRect { x: number; y: number; w: number; h: number }
 
 /** Map units around a saw blade's outline that its layer redraws (teeth, outline, antialiasing) */
 const SAW_PAD = 6;
@@ -802,33 +801,6 @@ function toPixels(b: Bounds, scale: number, full: PixelRect): PixelRect {
   return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
 }
 
-/**
- * Merge overlapping rectangles (each pixel is then composed once). Past a few rectangles, or once
- * they cover most of the layer, one rectangle for the whole layer is cheaper.
- */
-function mergeRects(list: PixelRect[], full: PixelRect): PixelRect[] {
-  const rects = list.filter((r) => r.w > 0 && r.h > 0);
-  for (let merged = true; merged;) {
-    merged = false;
-    for (let i = 0; i < rects.length && !merged; i++) {
-      for (let j = i + 1; j < rects.length; j++) {
-        const a = rects[i];
-        const b = rects[j];
-        if (a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h) {
-          const x = Math.min(a.x, b.x);
-          const y = Math.min(a.y, b.y);
-          rects[i] = { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
-          rects.splice(j, 1);
-          merged = true;
-          break;
-        }
-      }
-    }
-  }
-  const area = rects.reduce((n, r) => n + r.w * r.h, 0);
-  if (rects.length > 8 || area > full.w * full.h * 0.6) return rects.length ? [full] : [];
-  return rects;
-}
 
 const layerCache = new WeakMap<readonly CompiledObject[], { key: string; layer: StaticLayer }>();
 /** The objects whose static layer each canvas drew last */
@@ -1185,30 +1157,31 @@ export function drawMap(
       const secret = conceal && o.role === 'secret';
       if (!movesWallMass(map, o, i) && !door && !secret) return;
       const on = shown(i) ? 1 : 0;
-      let a = 0, b = 0, c = 0, d = 0;
-      if (door) a = on ? doorOpenAt(m!, i) : 0;
+      // Reuse the pose for tracing below. Doors store their opening fraction in dx.
+      let dx = 0, dy = 0, cos = 0, sin = 0;
+      if (door) dx = on ? doorOpenAt(m!, i) : 0;
       else {
         transformAt(o, timeOf(i), tf);
         if (on) {
-          a = tf.dx;
-          b = tf.dy;
-          c = tf.cos;
-          d = tf.sin;
+          dx = tf.dx;
+          dy = tf.dy;
+          cos = tf.cos;
+          sin = tf.sin;
         }
       }
       // The cursor's reveal changes a secret wall's look without moving it
       const cx = secret ? cursor?.x ?? NaN : 0;
       const cy = secret ? cursor?.y ?? NaN : 0;
       let piece = dyn.pieces.get(i);
-      const same = !!piece && piece.on === on && piece.a === a && piece.b === b && piece.c === c && piece.d === d
+      const same = !!piece && piece.on === on && piece.dx === dx && piece.dy === dy && piece.cos === cos && piece.sin === sin
         && Object.is(piece.cx, cx) && Object.is(piece.cy, cy);
       if (piece) piece.stamp = stamp;
       if (same) return;
       const box = door ? doorReach(m!) : posedBounds(o, tf);
       if (piece) dirty.push(toPixels(piece.box, scale, full));
       dirty.push(toPixels(box, scale, full));
-      if (!piece) dyn.pieces.set(i, piece = { stamp, on, a, b, c, d, cx, cy, box });
-      else Object.assign(piece, { on, a, b, c, d, cx, cy, box });
+      if (!piece) dyn.pieces.set(i, piece = { stamp, on, dx, dy, cos, sin, cx, cy, box });
+      else Object.assign(piece, { on, dx, dy, cos, sin, cx, cy, box });
     });
     // Pieces no longer taking part (secret walls once covering stops) leave their old area
     for (const [i, piece] of dyn.pieces) {
@@ -1229,13 +1202,13 @@ export function drawMap(
       objects.forEach((o, i) => {
         if (o.dynamic && o.role === 'path' && shown(i)) {
           const k = o.src?.pierce ? 1 : 0;
-          tracePosed(cuts[k], o, timeOf(i));
+          tracePosed(cuts[k], o, dyn.pieces.get(i)!);
           anyCut[k] = true;
         }
       });
       const walls = new Path2D();
       objects.forEach((o, i) => {
-        if (o.dynamic && o.role === 'wall' && !isSaw(i) && shown(i)) tracePosed(walls, o, timeOf(i));
+        if (o.dynamic && o.role === 'wall' && !isSaw(i) && shown(i)) tracePosed(walls, o, dyn.pieces.get(i)!);
       });
       map.objects.forEach((m, i) => {
         if (!isDoor(m) || !shown(i)) return;

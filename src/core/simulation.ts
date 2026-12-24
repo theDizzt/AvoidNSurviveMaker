@@ -1,3 +1,4 @@
+import { SolidGrid } from './solid-grid';
 import { pointInPoly, segmentPolyCrossings } from './geometry';
 import { displayTime } from './time';
 import { compileMap, compileObject, compilePressCylinder, compileTiltedAbout, toLocal, toWorld, transformAt, type CompiledObject, type Transform } from './object';
@@ -127,6 +128,7 @@ export class Simulation {
   private readonly startArea: ZoneArea;
   private readonly goalArea: ZoneArea;
   /** Objects used for collision: paths and walls + START/GOAL as safe floor when the map has paths */
+  private readonly solidGrid?: SolidGrid;
   private readonly solids: readonly CompiledObject[];
   /** The first `safeCount` solids are safe zones */
   private readonly safeCount: number = 0;
@@ -326,6 +328,9 @@ export class Simulation {
     this.solids = solids;
     this.solidSrc = Int32Array.from(src);
     this.solidDoor = Int32Array.from(doorOf);
+    if (solids.length >= 64 && solids.some(o => o.travelBounds)) {
+      this.solidGrid = new SolidGrid(map.width, map.height, solids, this.solidDoor);
+    }
     this.solidSlide = Float64Array.from(slide);
     this.coins = this.objects.flatMap((o, i) => (o.role === 'coin' ? [i] : []));
     this.crystals = this.objects.flatMap((o, i) => (o.role === 'crystal' ? [i] : []));
@@ -833,7 +838,10 @@ export class Simulation {
     this.relevantCount = 0;
     const minX = Math.min(xa, xb), maxX = Math.max(xa, xb);
     const minY = Math.min(ya, yb), maxY = Math.max(ya, yb);
-    for (let i = 0; i < solids.length; i++) {
+    const candidates = this.solidGrid?.candidates(xa, ya, xb, yb);
+    const count = candidates?.length ?? solids.length;
+    for (let k = 0; k < count; k++) {
+      const i = candidates ? candidates[k] : k;
       const o = solids[i];
       const srcIdx = this.solidSrc[i];
       if (srcIdx >= 0 && this.hidden[srcIdx]) continue; // removed by a switch
